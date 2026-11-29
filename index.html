@@ -478,17 +478,19 @@ async function gfetch(path, body, signal){
   return d;
 }
 const ver = n => (n.match(/(\d+(?:\.\d+)?)/) || [0, 0])[1] * 1;
-async function pickModel(signal, force){
-  let m = ''; try{ m = localStorage.getItem(MODEL_KEY) || ''; }catch(e){}
-  if(m && !force) return m;
+async function listModels(signal, force){
+  let L = null; try{ L = JSON.parse(localStorage.getItem(MODEL_KEY) || 'null'); }catch(e){}
+  if(Array.isArray(L) && L.length && !force) return L;
   const d = await gfetch('models?pageSize=200', null, signal);
-  const ok = (d.models || []).filter(x => (x.supportedGenerationMethods || []).includes('generateContent'))
-    .map(x => x.name.replace(/^models\//, ''))
-    .filter(n => /^gemini-[\d.]+-flash$/.test(n) || /^gemini-flash-latest$/.test(n));
-  ok.sort((a, b) => ver(b) - ver(a));
-  m = ok.find(n => n !== 'gemini-flash-latest') || ok[0] || 'gemini-flash-latest';
-  try{ localStorage.setItem(MODEL_KEY, m); }catch(e){}
-  return m;
+  const names = (d.models || []).filter(x => (x.supportedGenerationMethods || []).includes('generateContent'))
+    .map(x => x.name.replace(/^models\//, ''));
+  const flash = names.filter(n => /^gemini-[\d.]+-flash$/.test(n)).sort((x, y) => ver(y) - ver(x));
+  const lite = names.filter(n => /^gemini-[\d.]+-flash-lite$/.test(n)).sort((x, y) => ver(y) - ver(x));
+  const latest = names.filter(n => /^gemini-flash(-lite)?-latest$/.test(n));
+  L = [...flash, ...latest, ...lite];
+  if(!L.length) L = ['gemini-flash-latest'];
+  try{ localStorage.setItem(MODEL_KEY, JSON.stringify(L)); }catch(e){}
+  return L;
 }
 function b64(blob){
   return new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(',')[1]); r.onerror = rej; r.readAsDataURL(blob); });
@@ -572,9 +574,18 @@ async function analyze(){
       parts.push({inline_data: {mime_type: type, data: await b64(draft.blob)}});
     }
     parts.push({text: prompt(hint, !!draft.blob)});
-    let model = await pickModel(ctl.signal), res;
-    try{ res = await ask(model, parts, ctl.signal); }
-    catch(e){ if(e.status === 404){ model = await pickModel(ctl.signal, true); res = await ask(model, parts, ctl.signal); } else throw e; }
+    let models = await listModels(ctl.signal), res, last;
+    for(let i = 0; i < Math.min(models.length, 4) && !res; i++){
+      try{ res = await ask(models[i], parts, ctl.signal); }
+      catch(e){
+        last = e;
+        if(e.name === 'AbortError') throw e;
+        if(e.status === 404 && i === 0){ models = await listModels(ctl.signal, true); i = -1; continue; }
+        if(![429, 500, 502, 503, 504, 404].includes(e.status)) throw e;
+        msg('Modèle occupé, essai d’un autre…', true);
+      }
+    }
+    if(!res) throw last;
     if(!draft) return;
     const text = (((res.candidates || [])[0] || {}).content || {}).parts || [];
     const r = parseJson(text.map(p => p.text || '').join(''));
