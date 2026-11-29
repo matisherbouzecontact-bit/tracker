@@ -1,0 +1,4 @@
+.outils/
+.netlify-site-id
+deploie.sh
+.DS_Store
