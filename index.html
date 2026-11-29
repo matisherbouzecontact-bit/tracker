@@ -464,7 +464,7 @@ async function prepare(file){
 
 /* ---------- Brouillon ---------- */
 const KEY = 'tracker-cle-google';
-const MODEL_KEY = 'tracker-modele';
+const MODEL_KEY = 'tracker-modeles-v2';
 const API = 'https://generativelanguage.googleapis.com/v1beta/';
 const getKey = () => { try{ return localStorage.getItem(KEY) || ''; }catch(e){ return ''; } };
 async function gfetch(path, body, signal){
@@ -487,7 +487,8 @@ async function listModels(signal, force){
   const flash = names.filter(n => /^gemini-[\d.]+-flash$/.test(n)).sort((x, y) => ver(y) - ver(x));
   const lite = names.filter(n => /^gemini-[\d.]+-flash-lite$/.test(n)).sort((x, y) => ver(y) - ver(x));
   const latest = names.filter(n => /^gemini-flash(-lite)?-latest$/.test(n));
-  L = [...flash, ...latest, ...lite];
+  L = [...latest.filter(n => !/lite/.test(n)), ...flash.slice(0, 2), ...latest.filter(n => /lite/.test(n)), ...lite.slice(0, 1)];
+  L = [...new Set(L)];
   if(!L.length) L = ['gemini-flash-latest'];
   try{ localStorage.setItem(MODEL_KEY, JSON.stringify(L)); }catch(e){}
   return L;
@@ -550,16 +551,24 @@ function errCopy(e){
   if(st === 400 && /api key/i.test(m)) return 'Clé IA refusée : vérifie-la dans les réglages en bas.';
   if(st === 401 || st === 403) return 'Clé IA refusée : vérifie-la dans les réglages en bas.';
   if(st === 429) return 'Limite gratuite atteinte pour l’instant, réessaie dans une minute.';
-  if(st === 503 || st === 500) return 'Service de Google surchargé, relance dans un instant.';
+  if(st === 503 || st === 500 || st === 408) return 'Google ne répond pas pour l’instant (' + (e.model || '') + ', ' + st + '). Relance dans une minute.';
   if(e && e.code === 'invalid_json') return 'Réponse illisible, relance l’estimation.';
   if(name === 'TypeError') return 'Pas de connexion, relance quand tu as du réseau.';
-  return 'Erreur ' + (st || '') + ' : ' + m.slice(0, 120);
+  return 'Aucun modèle n’a répondu (' + (e.model || '') + ', ' + (st || '?') + ' : ' + m.slice(0, 100) + ').';
 }
 async function ask(model, parts, signal){
-  return gfetch('models/' + model + ':generateContent', {
-    contents: [{role: 'user', parts}],
-    generationConfig: {responseMimeType: 'application/json', temperature: 0.2}
-  }, signal);
+  const t = new AbortController(), stop = () => t.abort();
+  signal.addEventListener('abort', stop);
+  const timer = setTimeout(stop, 20000);
+  try{
+    return await gfetch('models/' + model + ':generateContent', {
+      contents: [{role: 'user', parts}],
+      generationConfig: {responseMimeType: 'application/json', temperature: 0.2}
+    }, t.signal);
+  }catch(e){
+    if(!signal.aborted && t.signal.aborted){ const x = new Error('pas de réponse en 20 s'); x.status = 408; throw x; }
+    throw e;
+  }finally{ clearTimeout(timer); signal.removeEventListener('abort', stop); }
 }
 async function analyze(){
   if(!draft) return;
@@ -576,13 +585,13 @@ async function analyze(){
     parts.push({text: prompt(hint, !!draft.blob)});
     let models = await listModels(ctl.signal), res, last;
     for(let i = 0; i < Math.min(models.length, 4) && !res; i++){
+      msg('Estimation en cours (essai ' + (i + 1) + ', ' + models[i] + ')…', true);
       try{ res = await ask(models[i], parts, ctl.signal); }
       catch(e){
-        last = e;
+        last = e; last.model = models[i];
         if(e.name === 'AbortError') throw e;
         if(e.status === 404 && i === 0){ models = await listModels(ctl.signal, true); i = -1; continue; }
-        if(![429, 500, 502, 503, 504, 404].includes(e.status)) throw e;
-        msg('Modèle occupé, essai d’un autre…', true);
+        if(![408, 429, 500, 502, 503, 504, 404].includes(e.status)) throw e;
       }
     }
     if(!res) throw last;
